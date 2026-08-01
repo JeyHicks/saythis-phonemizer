@@ -1,0 +1,120 @@
+<Project>
+  <!--
+    Ships the Microsoft Visual C++ runtime beside our executables.
+
+    Why: the two native libraries the AI voices depend on link dynamically against the MSVC
+    runtime rather than the OS-provided Universal CRT.
+
+      espeak-ng-win-amd64.dll  (phonemizer process) -> MSVCP140, VCRUNTIME140, VCRUNTIME140_1
+      onnxruntime.dll          (app process)        -> MSVCP140, MSVCP140_1, VCRUNTIME140,
+                                                       VCRUNTIME140_1
+
+    A development machine has these because Visual Studio installs the VC++ redistributable
+    system-wide, so this never fails locally. A clean Windows machine does not, and both
+    processes fail to load with "VCRUNTIME140_1.dll was not found" — AI voices are dead while
+    Microsoft voices keep working, which makes it look like a licensing bug rather than a
+    missing dependency. Found on a Store install during the private beta (2026-07-28).
+
+    Deploying these DLLs app-locally is the use the redistributable exists for. The alternative
+    is declaring a Microsoft.VCLibs framework dependency in the appxmanifest and letting the
+    Store provision it; app-local is used here because it is self-contained and can be verified
+    by inspecting the package, with no dependency on Store provisioning at install time.
+
+    The runtime must sit in the *same folder as the dependent native DLL*, not merely beside the
+    executable. When a native DLL is loaded by absolute path (as KokoroSharp loads espeak-ng from
+    its own espeak\ subfolder), Windows substitutes that DLL's directory for the application
+    directory when resolving its imports, so a CRT one level up in the executable's folder is
+    never found. 0.2.1 shipped the CRT beside both executables and AI voices still failed on a
+    clean machine for exactly this reason. Projects therefore list every subfolder holding such a
+    DLL in VcRuntimeSubfolder.
+
+    Override VcRedistDir on the command line to pin a specific redistributable.
+  -->
+
+  <Target Name="ResolveVcRedistDir" Condition="'$(VcRedistDir)' == ''">
+    <ItemGroup>
+      <!-- One marker file per candidate CRT folder, across VS editions and toolset versions.
+           Globbing a known file keeps this bounded instead of walking the whole VS tree.
+
+           Both Program Files roots are searched deliberately: Visual Studio's MSBuild.exe is a
+           32-bit process, so SpecialFolder.ProgramFiles resolves to "Program Files (x86)" there
+           and would miss a 64-bit VS install, even though "dotnet build" finds it. ProgramW6432
+           is the 64-bit root regardless of the host process's bitness. -->
+      <_VcCrtMarker Include="$(ProgramW6432)\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\vcruntime140.dll" />
+      <_VcCrtMarker Include="$(MSBuildProgramFiles32)\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\vcruntime140.dll" />
+    </ItemGroup>
+    <PropertyGroup>
+      <!-- Item batching assigns once per item, so the last (highest toolset version, since the
+           paths sort lexicographically) wins. Any of these versions satisfies the imports —
+           taking a single folder matters only so the CRT DLLs are not mixed across versions. -->
+      <VcRedistDir>%(_VcCrtMarker.RootDir)%(_VcCrtMarker.Directory)</VcRedistDir>
+    </PropertyGroup>
+    <Error Condition="'$(VcRedistDir)' == ''"
+           Text="Visual C++ redistributable DLLs not found. AI voices would fail on any machine without the VC++ redistributable installed. Install the Visual Studio 'Desktop development with C++' workload, or pass /p:VcRedistDir=&lt;path to Microsoft.VCxxx.CRT&gt;." />
+    <Message Importance="normal" Text="Bundling the VC++ runtime from $(VcRedistDir)" />
+  </Target>
+
+  <!-- Normal build output, so running from bin\ behaves like the shipped package. -->
+  <Target Name="CopyVcRuntimeToOutput" AfterTargets="Build" DependsOnTargets="ResolveVcRedistDir">
+    <ItemGroup>
+      <_VcRuntimeDll Include="$(VcRedistDir)\*.dll" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_VcRuntimeDll)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+    <!-- Batches once per subfolder; each pass copies the whole CRT into that folder. -->
+    <Copy SourceFiles="@(_VcRuntimeDll)" DestinationFolder="$(OutDir)%(VcRuntimeSubfolder.Identity)"
+          SkipUnchangedFiles="true" />
+  </Target>
+
+  <!-- Publish output, which is what the packaging project harvests into the MSIX. -->
+  <Target Name="AddVcRuntimeToPublish" BeforeTargets="ComputeResolvedFilesToPublishList" DependsOnTargets="ResolveVcRedistDir">
+    <ItemGroup>
+      <_VcRuntimeDllToPublish Include="$(VcRedistDir)\*.dll" />
+      <ResolvedFileToPublish Include="@(_VcRuntimeDllToPublish)">
+        <RelativePath>%(Filename)%(Extension)</RelativePath>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      </ResolvedFileToPublish>
+      <!-- Batches once per subfolder, tagging every CRT DLL with the folder it belongs in, so
+           RelativePath below can read the folder and the filename off the same item. -->
+      <_VcRuntimeDllInSubfolder Include="@(_VcRuntimeDllToPublish)">
+        <VcSubfolder>%(VcRuntimeSubfolder.Identity)</VcSubfolder>
+      </_VcRuntimeDllInSubfolder>
+      <!-- Metadata is qualified: unqualified %(VcSubfolder) batches over ResolvedFileToPublish,
+           which already holds every other publish file and has no such metadata. -->
+      <ResolvedFileToPublish Include="@(_VcRuntimeDllInSubfolder)">
+        <RelativePath>%(_VcRuntimeDllInSubfolder.VcSubfolder)\%(_VcRuntimeDllInSubfolder.Filename)%(_VcRuntimeDllInSubfolder.Extension)</RelativePath>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      </ResolvedFileToPublish>
+    </ItemGroup>
+  </Target>
+
+  <!-- Guards the invariant this file exists to hold. Rather than trusting the VcRuntimeSubfolder
+       list, this searches the built output for the native DLLs that import the CRT and checks
+       each one has it as a sibling. That way a dependency moving to a different folder in a
+       future KokoroSharp or onnxruntime package fails the build instead of shipping broken. -->
+  <!-- The hook has to be chosen per project, because a target runs at most once per build: listing
+       two hooks would fire after whichever came first and be skipped for the second, not run twice.
+       The default is fine where the dependent DLL is an ordinary build asset, like onnxruntime in
+       the app. A project whose native DLL is deployed by some later AfterTargets="Build" target
+       must name that target instead — the phonemizer sets CopyContent, KokoroSharp's target that
+       unpacks espeak, which is registered after this file and so has not run at the end of Build. -->
+  <PropertyGroup>
+    <VcRuntimeVerifyHook Condition="'$(VcRuntimeVerifyHook)' == ''">CopyVcRuntimeToOutput</VcRuntimeVerifyHook>
+  </PropertyGroup>
+  <Target Name="VerifyVcRuntimeBesideNativeDlls" AfterTargets="$(VcRuntimeVerifyHook)">
+    <ItemGroup>
+      <!-- Nested publish trees (publish\, msixpublish\) are excluded. Publish never clears them,
+           so they accumulate files from earlier builds — both currently hold a phonemizer folder
+           under the project's pre-rename name — and neither is where the packaging project gets
+           the helper from: it harvests that from the phonemizer project's own build output, which
+           this same check covers when that project builds. Including them would fail every build
+           over stale output that does not ship. -->
+      <_VcDependentNativeDll Include="$(OutDir)**\espeak-ng-win-amd64.dll;$(OutDir)**\onnxruntime.dll"
+                             Exclude="$(OutDir)**\publish\**;$(OutDir)**\msixpublish\**" />
+    </ItemGroup>
+    <!-- The emptiness test matters: batching an empty item list still runs the task once, with
+         blank metadata, so without it a build where nothing matched would fail with an error
+         naming no file at all rather than quietly having nothing to check. -->
+    <Error Condition="'@(_VcDependentNativeDll)' != '' AND !Exists('%(_VcDependentNativeDll.RootDir)%(_VcDependentNativeDll.Directory)vcruntime140_1.dll')"
+           Text="%(_VcDependentNativeDll.Filename)%(_VcDependentNativeDll.Extension) sits in %(_VcDependentNativeDll.RootDir)%(_VcDependentNativeDll.Directory) with no VC++ runtime beside it, so it cannot load on a machine without the VC++ redistributable installed. Add that folder to VcRuntimeSubfolder in this project." />
+  </Target>
+</Project>
